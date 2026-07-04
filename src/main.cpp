@@ -1,555 +1,351 @@
-#include <Arduino.h>
-#include <M5Unified.h>
-#include <SD_MMC.h>
+#include "app.h"
 #include <qrcode.h>
+#include <list>
 #include "logo.h"
 
-namespace {
+// --- OpenFontRender filesystem support (PSRAM memory-backed) ---
+// FreeType's cache manager may call fopen/fread/fseek/ftell internally
+// even when the font was loaded from a memory buffer.  We redirect all
+// file I/O to the PSRAM font buffer so the SD card is never touched
+// during font rendering.
+
+struct OfrMemFile {
+  const uint8_t* data;
+  size_t         size;
+  size_t         pos;
+};
+static OfrMemFile s_ofrMemFile = {nullptr, 0, 0};
+
+FT_FILE *OFR_fopen(const char *filename, const char *mode) {
+  // Serve any font file request from the PSRAM buffer
+  extern uint8_t* g_fontBuf;
+  extern size_t   g_fontBufSize;
+  if (!g_fontBuf || g_fontBufSize == 0) return nullptr;
+  s_ofrMemFile = {g_fontBuf, g_fontBufSize, 0};
+  return (FT_FILE*)&s_ofrMemFile;
+}
+
+void OFR_fclose(FT_FILE *stream) {
+  // Nothing to close — memory buffer is persistent
+}
+
+size_t OFR_fread(void *ptr, size_t size, size_t nmemb, FT_FILE *stream) {
+  OfrMemFile* mf = (OfrMemFile*)stream;
+  size_t total = size * nmemb;
+  size_t avail = (mf->pos < mf->size) ? (mf->size - mf->pos) : 0;
+  if (total > avail) total = avail;
+  if (total > 0) {
+    memcpy(ptr, mf->data + mf->pos, total);
+    mf->pos += total;
+  }
+  return total;
+}
+
+int OFR_fseek(FT_FILE *stream, long int offset, int whence) {
+  OfrMemFile* mf = (OfrMemFile*)stream;
+  long newPos;
+  switch (whence) {
+    case SEEK_SET: newPos = offset; break;
+    case SEEK_CUR: newPos = (long)mf->pos + offset; break;
+    case SEEK_END: newPos = (long)mf->size + offset; break;
+    default: return -1;
+  }
+  if (newPos < 0 || (size_t)newPos > mf->size) return -1;
+  mf->pos = (size_t)newPos;
+  return 0;
+}
+
+long int OFR_ftell(FT_FILE *stream) {
+  return (long int)((OfrMemFile*)stream)->pos;
+}
+
+// ========================
+// Core global definitions
+// ========================
 const char* kAppName = "M5Stack Tab 5 Adventure";
 const char* kAppVersion = "0.1.0";
 const char* kAuthor = "Yule Show";
 const char* kGithubUrl = "https://github.com/yuleshow";
-
-constexpr uint8_t kBrightness = 50;
-constexpr int kRotationLandscape = 3;
-
-enum class Screen {
-  Welcome,
-  Dashboard,
-  App1,
-  App2,
-  App3,
-  App4,
-  App5,
-  App6,
-  App7,
-  App8
-};
-
-struct Icon {
-  const char* label;
-  int x;
-  int y;
-  int w;
-  int h;
-};
 
 Screen g_screen = Screen::Welcome;
 bool g_needsRedraw = true;
 bool g_sdMounted = false;
 Icon g_icons[8];
 
-// Photo frame state
-String g_photoFiles[100];
-int g_photoCount = 0;
-int g_currentPhotoIndex = -1;
-unsigned long g_lastPhotoChange = 0;
-const unsigned long kPhotoInterval = 15000; // 15 seconds
-bool g_forcePhotoRedraw = false;
-
-// Calendar state
-struct CalendarEvent {
-  String summary;
-  int year;
-  int month;
-  int day;
-  String time;
-  String rrule;  // Recurrence rule
-};
-CalendarEvent g_events[800];
-int g_eventCount = 0;
-int g_calendarYear = 2026;
-int g_calendarMonth = 2; // February
-int g_calendarDay = 9; // Current day for week view
-int g_weekOffset = 0; // Week offset from current week
-
-// Todo state
-struct TodoTask {
-  String title;
-  bool completed;
-};
-TodoTask g_tasks[50];
-int g_taskCount = 0;
-int g_taskScrollOffset = 0;
-
-// Custom fonts from SD card
-bool g_fontsLoaded = false;
-
-constexpr int kIconCount = 8;
-constexpr int kIconDisplaySize = 200;  // Size to display icons on screen
-
 const char* kIconLabels[kIconCount] = {
-  "Calendar", "To-Do", "Photo Frame", "News",
-  "Weather", "Demo", "Setup", "About"
+  "Calendar", "To-Do", "Photo Frame", "Mahjong",
+  "Toys", "Mac Stats", "Setup", "About"
 };
 
-char g_iconPath[64];
+// OpenFontRender global
+OpenFontRender g_ofr;
+bool g_ofrReady = false;
+uint8_t* g_fontBuf = nullptr;  // Font data in PSRAM (persistent)
+size_t   g_fontBufSize = 0;
+
+// Dashboard icon sprites cached in PSRAM (loaded once at boot)
+static M5Canvas* s_iconSprites[kIconCount] = {};
+static bool s_iconsLoaded = false;
+
+static void loadIconSprites() {
+  if (s_iconsLoaded || !g_sdMounted) return;
+  int loaded = 0;
+  for (int i = 0; i < kIconCount; i++) {
+    char path[64];
+    snprintf(path, sizeof(path), "/icons/icon-%d.png", i + 1);
+    File file = SD_MMC.open(path);
+    if (!file) { continue; }
+    size_t sz = file.size();
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
+    if (!buf) { file.close(); continue; }
+    file.read(buf, sz);
+    file.close();
+    s_iconSprites[i] = new M5Canvas(&M5.Display);
+    s_iconSprites[i]->setPsram(true);
+    if (!s_iconSprites[i]->createSprite(256, 256)) {
+      delete s_iconSprites[i];
+      s_iconSprites[i] = nullptr;
+      heap_caps_free(buf);
+      continue;
+    }
+    s_iconSprites[i]->drawPng(buf, sz, 0, 0);
+    heap_caps_free(buf);
+    loaded++;
+  }
+  s_iconsLoaded = true;
+  Serial.printf("Dashboard icons loaded to PSRAM: %d/%d\n", loaded, kIconCount);
+}
+
+// ========================
+// Core utility functions
+// ========================
+
+void loadTTFFont() {
+  if (!g_sdMounted) {
+    Serial.println("TTF load skipped: SD not mounted");
+    return;
+  }
+  // Verify font file exists before attempting to load
+  bool exists = SD_MMC.exists("/fonts/GenYoMinTW-Regular.ttf");
+  Serial.printf("TTF file exists: %s\n", exists ? "YES" : "NO");
+  if (!exists) return;
+
+  // Read the entire font file into PSRAM so FreeType never needs the SD card again
+  if (!g_fontBuf) {
+    File f = SD_MMC.open("/fonts/GenYoMinTW-Regular.ttf", "r");
+    if (!f) { Serial.println("TTF open failed"); return; }
+    g_fontBufSize = f.size();
+    g_fontBuf = (uint8_t*)heap_caps_malloc(g_fontBufSize, MALLOC_CAP_SPIRAM);
+    if (!g_fontBuf) {
+      Serial.printf("TTF PSRAM alloc failed (%u bytes)\n", g_fontBufSize);
+      f.close();
+      return;
+    }
+    size_t r = f.read(g_fontBuf, g_fontBufSize);
+    f.close();
+    Serial.printf("TTF loaded to PSRAM: %u / %u bytes\n", r, g_fontBufSize);
+    if (r != g_fontBufSize) {
+      heap_caps_free(g_fontBuf);
+      g_fontBuf = nullptr;
+      return;
+    }
+  }
+
+  g_ofr.setDrawer(M5.Display);
+  g_ofr.setSerial(Serial);
+  // Increase FreeType glyph cache (default is 1 byte = no caching!)
+  // 1 face, 32 sizes, 4MB bitmap cache in PSRAM
+  g_ofr.setCacheSize(1, 32, 1 * 1024 * 1024);
+  FT_Error err = g_ofr.loadFont(g_fontBuf, g_fontBufSize);
+  if (err == 0) {
+    g_ofrReady = true;
+    g_ofr.setBackgroundFillMethod(BgFillMethod::None);
+    Serial.printf("TTF font loaded from PSRAM OK (%u bytes)\n", g_fontBufSize);
+  } else {
+    Serial.printf("TTF font load FAILED: %d\n", err);
+  }
+}
+
+
+
+// Draw text using TTF font (fallback to basic built-in font if not loaded)
+void drawText(const char* str, int x, int y, uint16_t color, int size,
+              Align align, uint16_t bg) {
+  if (!str || !str[0]) return;
+  if (g_ofrReady) {
+    // Re-bind drawer every call — sprite operations (pushSprite /
+    // pushRotateZoom) can silently redirect OFR's render target,
+    // causing drawString to return 0.  This is a cheap pointer
+    // assignment that guarantees the drawer is always valid.
+    g_ofr.setDrawer(M5.Display);
+    g_ofr.setFontSize(size);
+    g_ofr.setFontColor(color, bg);
+    g_ofr.setAlignment(align);
+    uint16_t n = g_ofr.drawString(str, x, y);
+    if (n == 0) {
+      Serial.printf("[OFR WARN] drawString returned 0: str=\"%s\" @(%d,%d) sz=%d\n",
+        str, x, y, size);
+    }
+  } else {
+    M5.Display.setTextColor(color);
+    M5.Display.drawString(str, x, y);
+  }
+}
+
+// Recursively delete macOS-generated dot files (.DS_Store, ._, .Spotlight, .Trashes, etc.)
+void cleanMacDotFiles(const char* dirPath) {
+  File dir = SD_MMC.open(dirPath);
+  if (!dir || !dir.isDirectory()) return;
+
+  std::list<String> filesToDelete;
+  std::list<String> dirsToDelete;
+  std::list<String> subDirs;
+
+  File entry = dir.openNextFile();
+  while (entry) {
+    String name = entry.name();  // full path
+    // Get just the filename part
+    int lastSlash = name.lastIndexOf('/');
+    String fname = (lastSlash >= 0) ? name.substring(lastSlash + 1) : name;
+
+    if (fname.startsWith(".")) {
+      if (entry.isDirectory()) {
+        // Delete contents first, then the directory
+        cleanMacDotFiles(name.c_str());
+        dirsToDelete.push_back(name);
+      } else {
+        filesToDelete.push_back(name);
+      }
+    } else if (entry.isDirectory()) {
+      subDirs.push_back(name);
+    }
+    entry = dir.openNextFile();
+  }
+  dir.close();
+
+  // Delete dot files, then dot directories
+  for (auto& path : filesToDelete) {
+    SD_MMC.remove(path.c_str());
+    Serial.printf("Deleted file: %s\n", path.c_str());
+  }
+  for (auto& path : dirsToDelete) {
+    SD_MMC.rmdir(path.c_str());
+    Serial.printf("Deleted dir: %s\n", path.c_str());
+  }
+
+  // Recurse into non-dot subdirectories
+  for (auto& sub : subDirs) {
+    cleanMacDotFiles(sub.c_str());
+  }
+}
+
+// ========================
+// Universal status bar (time top-left, battery top-right)
+// ========================
+static constexpr int kStatusBarH = 28;
+
+void drawStatusBar(uint16_t bgColor) {
+  int w = M5.Display.width();
+
+  // --- Time (top-left) ---
+  {
+    struct tm timeinfo;
+    char timeBuf[16] = "--:--";
+    if (getLocalTime(&timeinfo, 0)) {
+      strftime(timeBuf, sizeof(timeBuf), "%H:%M", &timeinfo);
+    }
+    drawText(timeBuf, 8, 4, TFT_WHITE, 20, Align::TopLeft, bgColor);
+  }
+
+  // --- Battery (top-right) ---
+  {
+    int level = M5.Power.getBatteryLevel();  // 0-100 or -1
+    bool charging = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+
+    // Battery icon (26x14)
+    int bx = w - 44, by = 6;
+    int bw = 26, bh = 14;
+    uint16_t borderCol = TFT_WHITE;
+    M5.Display.drawRect(bx, by, bw, bh, borderCol);
+    M5.Display.fillRect(bx + bw, by + 3, 3, 8, borderCol); // nub
+
+    // Fill based on level
+    uint16_t fillCol = TFT_GREEN;
+    if (level >= 0) {
+      if (level <= 15) fillCol = TFT_RED;
+      else if (level <= 40) fillCol = TFT_YELLOW;
+      int fillW = (bw - 4) * level / 100;
+      if (fillW > 0) M5.Display.fillRect(bx + 2, by + 2, fillW, bh - 4, fillCol);
+      // Clear unfilled part
+      int clearW = (bw - 4) - fillW;
+      if (clearW > 0) M5.Display.fillRect(bx + 2 + fillW, by + 2, clearW, bh - 4, bgColor);
+    }
+
+    // Percentage text
+    char batBuf[8];
+    if (level >= 0) snprintf(batBuf, sizeof(batBuf), "%d%%", level);
+    else snprintf(batBuf, sizeof(batBuf), "?%%");
+    drawText(batBuf, bx - 4, 4, TFT_WHITE, 16, Align::TopRight, bgColor);
+
+    // Charging indicator — draw a small lightning bolt with primitives
+    if (charging) {
+      int lx = bx - 18, ly = by;
+      M5.Display.fillTriangle(lx+4, ly, lx, ly+6, lx+6, ly+6, TFT_YELLOW);
+      M5.Display.fillTriangle(lx+2, ly+5, lx+6, ly+5, lx+4, ly+12, TFT_YELLOW);
+    }
+  }
+}
+
+// ========================
+// Universal back button (lower-right corner)
+// ========================
+static constexpr int kBackBtnW = 80;
+static constexpr int kBackBtnH = 44;
+static constexpr int kBackBtnMargin = 12;
+
+void drawBackButton(uint16_t bgColor) {
+  int w = M5.Display.width();
+  int h = M5.Display.height();
+  int bx = w - kBackBtnW - kBackBtnMargin;
+  int by = h - kBackBtnH - kBackBtnMargin;
+  M5.Display.fillRoundRect(bx, by, kBackBtnW, kBackBtnH, 10, 0x3186);
+  M5.Display.drawRoundRect(bx, by, kBackBtnW, kBackBtnH, 10, TFT_WHITE);
+  drawText("\xe2\x86\x90", bx + kBackBtnW / 2, by + kBackBtnH / 2, TFT_WHITE, 24, Align::MiddleCenter, 0x3186); // ←
+}
+
+bool hitBackButton(int tx, int ty) {
+  int w = M5.Display.width();
+  int h = M5.Display.height();
+  int bx = w - kBackBtnW - kBackBtnMargin;
+  int by = h - kBackBtnH - kBackBtnMargin;
+  return (tx >= bx && tx <= bx + kBackBtnW && ty >= by && ty <= by + kBackBtnH);
+}
+
+
+static char g_iconPath[64];
 const char* getIconPath(int index) {
-  snprintf(g_iconPath, sizeof(g_iconPath), "/M5Stack-Tab-5-Adventure/icons/icon-%d.png", index + 1);
+  snprintf(g_iconPath, sizeof(g_iconPath), "/icons/icon-%d.png", index + 1);
   return g_iconPath;
 }
 
-// Load custom fonts from SD card
-void loadCustomFonts() {
-  // Disabled for now - use built-in fonts
-  g_fontsLoaded = false;
-}
-
-// Helper to set font for calendar events (small size)
-void setCalendarFont() {
-  M5.Display.setFont(&fonts::efontTW_24);
-  M5.Display.setTextSize(1.5);
-}
-
-// Helper to set font for todo list (medium size)
-void setTodoFont() {
-  M5.Display.setFont(&fonts::efontTW_24);
-  M5.Display.setTextSize(2);
-}
-
-// Unload custom font
-void unloadCustomFont() {
-  M5.Display.setFont(&fonts::Font0);
-}
-
-// Parse date from YYYYMMDD format
-void parseDate(const String& dateStr, int& year, int& month, int& day) {
-  if (dateStr.length() >= 8) {
-    year = dateStr.substring(0, 4).toInt();
-    month = dateStr.substring(4, 6).toInt();
-    day = dateStr.substring(6, 8).toInt();
-  }
-}
-
-// Parse time from HHMMSS format
-String parseTime(const String& timeStr) {
-  if (timeStr.length() >= 6) {
-    int hour = timeStr.substring(0, 2).toInt();
-    int minute = timeStr.substring(2, 4).toInt();
-    char buf[10];
-    snprintf(buf, sizeof(buf), "%02d:%02d", hour, minute);
-    return String(buf);
-  }
-  return "";
-}
-
-// Load calendar events from .ics file
-void loadCalendarEvents() {
-  g_eventCount = 0;
-  if (!g_sdMounted) return;
-  
-  File file = SD_MMC.open("/M5Stack-Tab-5-Adventure/calendar/calendar.ics");
-  if (!file) return;
-  
-  String currentSummary = "";
-  String currentDate = "";
-  String currentTime = "";
-  String currentRRule = "";
-  
-  while (file.available() && g_eventCount < 800) {
-    String line = file.readStringUntil('\n');
-    line.trim();
-    
-    if (line.startsWith("SUMMARY:")) {
-      currentSummary = line.substring(8);
-    } else if (line.startsWith("RRULE:")) {
-      currentRRule = line.substring(6);
-    } else if (line.startsWith("DTSTART")) {
-      int colonPos = line.indexOf(':');
-      if (colonPos > 0) {
-        String datetime = line.substring(colonPos + 1);
-        if (datetime.length() >= 8) {
-          currentDate = datetime.substring(0, 8);
-          if (datetime.length() >= 15 && datetime.charAt(8) == 'T') {
-            currentTime = parseTime(datetime.substring(9, 15));
-          }
-        }
-      }
-    } else if (line.startsWith("END:VEVENT")) {
-      if (currentSummary.length() > 0 && currentDate.length() >= 8) {
-        int year, month, day;
-        parseDate(currentDate, year, month, day);
-        g_events[g_eventCount] = {currentSummary, year, month, day, currentTime, currentRRule};
-        g_eventCount++;
-      }
-      currentSummary = "";
-      currentDate = "";
-      currentTime = "";
-      currentRRule = "";
-    }
-  }
-  file.close();
-}
-
-// Load todo tasks from JSON
-void loadTodoTasks() {
-  g_taskCount = 0;
-  if (!g_sdMounted) return;
-  
-  File file = SD_MMC.open("/M5Stack-Tab-5-Adventure/tasks/tasks.json");
-  if (!file) return;
-  
-  // Read entire file as bytes to preserve UTF-8 encoding
-  size_t fileSize = file.size();
-  uint8_t* buffer = (uint8_t*)malloc(fileSize + 1);
-  if (!buffer) {
-    file.close();
-    return;
-  }
-  
-  file.read(buffer, fileSize);
-  buffer[fileSize] = 0;
-  String content = String((char*)buffer);
-  free(buffer);
-  file.close();
-  
-  // Simple JSON parsing for tasks - improved for UTF-8
-  int pos = 0;
-  while (pos < content.length() && g_taskCount < 50) {
-    int titlePos = content.indexOf("\"title\"", pos);
-    if (titlePos < 0) break;
-    
-    int valueStart = content.indexOf(":", titlePos);
-    if (valueStart < 0) break;
-    valueStart = content.indexOf("\"", valueStart);
-    if (valueStart < 0) break;
-    valueStart++;
-    
-    int valueEnd = valueStart;
-    while (valueEnd < content.length()) {
-      if (content.charAt(valueEnd) == '"' && content.charAt(valueEnd - 1) != '\\') {
-        break;
-      }
-      valueEnd++;
-    }
-    
-    String title = content.substring(valueStart, valueEnd);
-    
-    // Check if completed
-    bool completed = false;
-    int statusPos = content.indexOf("\"status\"", valueEnd);
-    int nextTaskPos = content.indexOf("\"title\"", valueEnd + 1);
-    if (statusPos > 0 && (nextTaskPos < 0 || statusPos < nextTaskPos)) {
-      int statusStart = content.indexOf("\"", statusPos + 8);
-      if (statusStart > 0) {
-        statusStart++;
-        int statusEnd = content.indexOf("\"", statusStart);
-        if (statusEnd > 0) {
-          String status = content.substring(statusStart, statusEnd);
-          completed = (status == "completed");
-        }
-      }
-    }
-    
-    if (title.length() > 0) {
-      g_tasks[g_taskCount] = {title, completed};
-      g_taskCount++;
-    }
-    
-    pos = valueEnd + 1;
-  }
-}
-
-// Calendar helper functions
-int getDaysInMonth(int year, int month) {
-  if (month == 2) {
-    bool isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    return isLeap ? 29 : 28;
-  }
-  if (month == 4 || month == 6 || month == 9 || month == 11) {
-    return 30;
-  }
-  return 31;
-}
-
-int getFirstDayOfMonth(int year, int month) {
-  // Zeller's congruence for day of week (0=Sun, 1=Mon, etc.)
-  if (month < 3) {
-    month += 12;
-    year -= 1;
-  }
-  int q = 1; // First day
-  int m = month;
-  int k = year % 100;
-  int j = year / 100;
-  int h = (q + ((13 * (m + 1)) / 5) + k + (k / 4) + (j / 4) - (2 * j)) % 7;
-  // Convert to 0=Sun, 1=Mon, etc.
-  return (h + 6) % 7;
-}
-
-int getDayOfWeek(int year, int month, int day) {
-  // Zeller's congruence
-  if (month < 3) {
-    month += 12;
-    year -= 1;
-  }
-  int q = day;
-  int m = month;
-  int k = year % 100;
-  int j = year / 100;
-  int h = (q + ((13 * (m + 1)) / 5) + k + (k / 4) + (j / 4) - (2 * j)) % 7;
-  return (h + 6) % 7;
-}
-
-void advanceDate(int& year, int& month, int& day, int days) {
-  day += days;
-  while (day > getDaysInMonth(year, month)) {
-    day -= getDaysInMonth(year, month);
-    month++;
-    if (month > 12) {
-      month = 1;
-      year++;
-    }
-  }
-  while (day < 1) {
-    month--;
-    if (month < 1) {
-      month = 12;
-      year--;
-    }
-    day += getDaysInMonth(year, month);
-  }
-}
-
-// Check if an event occurs on a specific date (considering recurrence)
-bool eventOccursOnDate(const CalendarEvent& event, int year, int month, int day) {
-  // Direct date match
-  if (event.year == year && event.month == month && event.day == day) {
-    return true;
-  }
-  
-  // Check recurrence rule
-  if (event.rrule.length() > 0) {
-    // Check UNTIL clause if present
-    int untilPos = event.rrule.indexOf("UNTIL=");
-    if (untilPos >= 0) {
-      String untilStr = event.rrule.substring(untilPos + 6);
-      int semicolon = untilStr.indexOf(';');
-      if (semicolon > 0) {
-        untilStr = untilStr.substring(0, semicolon);
-      }
-      // Parse UNTIL date (format: YYYYMMDD)
-      if (untilStr.length() >= 8) {
-        int untilYear = untilStr.substring(0, 4).toInt();
-        int untilMonth = untilStr.substring(4, 6).toInt();
-        int untilDay = untilStr.substring(6, 8).toInt();
-        
-        // Check if current date is after UNTIL date
-        if (year > untilYear || 
-            (year == untilYear && month > untilMonth) ||
-            (year == untilYear && month == untilMonth && day > untilDay)) {
-          return false; // Event has expired
-        }
-      }
-    }
-    
-    // Handle FREQ=YEARLY (most common in the data)
-    if (event.rrule.indexOf("FREQ=YEARLY") >= 0) {
-      // Event recurs yearly on same month/day
-      if (event.month == month && event.day == day) {
-        // Only show if current date is on or after the original event date
-        if (year > event.year || (year == event.year && month >= event.month)) {
-          return true;
-        }
-      }
-    }
-    // Can add more FREQ types here (DAILY, WEEKLY, MONTHLY)
-  }
-  
-  return false;
-}
-
-void drawCalendar() {
-  M5.Display.clear(TFT_BLACK);
-  M5.Display.setTextColor(TFT_WHITE);
-  
-  // Calculate week start
-  int year = g_calendarYear;
-  int month = g_calendarMonth;
-  int day = g_calendarDay;
-  
-  // Add week offset
-  advanceDate(year, month, day, g_weekOffset * 7);
-  
-  int startDow = getDayOfWeek(year, month, day);
-  int startYear = year, startMonth = month, startDay = day;
-  
-  // Go back to Sunday of this week
-  advanceDate(startYear, startMonth, startDay, -startDow);
-  
-  // Header with date range
-  int endYear = startYear, endMonth = startMonth, endDay = startDay;
-  advanceDate(endYear, endMonth, endDay, 6);
-  
-  M5.Display.setTextSize(2);
-  M5.Display.setTextDatum(TC_DATUM);
-  const char* monthNames[] = {"", "Jan", "Feb", "Mar", "Apr", "May", "Jun", 
-                               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  char header[64];
-  if (startMonth == endMonth) {
-    snprintf(header, sizeof(header), "%s %d-%d, %d", monthNames[startMonth], startDay, endDay, startYear);
-  } else {
-    snprintf(header, sizeof(header), "%s %d - %s %d, %d", 
-             monthNames[startMonth], startDay, monthNames[endMonth], endDay, endYear);
-  }
-  M5.Display.drawString(header, M5.Display.width() / 2, 10);
-  
-  // Day names
-  const char* dayNames[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-  
-  // Draw 7 horizontal blocks for the week
+void layoutIcons() {
   int w = M5.Display.width();
-  int headerHeight = 50;
-  int footerHeight = 25;
-  int availableHeight = M5.Display.height() - headerHeight - footerHeight;
-  int cellH = availableHeight / 7;
-  int gridStartY = headerHeight;
-  
-  for (int dow = 0; dow < 7; dow++) {
-    int dayYear = startYear;
-    int dayMonth = startMonth;
-    int dayDay = startDay;
-    advanceDate(dayYear, dayMonth, dayDay, dow);
-    
-    int y = gridStartY + (dow * cellH);
-    
-    // Highlight today
-    bool isToday = (dayYear == 2026 && dayMonth == 2 && dayDay == 9);
-    if (isToday) {
-      M5.Display.fillRect(2, y + 2, w - 4, cellH - 4, TFT_DARKGREY);
-    }
-    
-    // Draw day name and date on the left
-    M5.Display.setTextDatum(TL_DATUM);
-    M5.Display.setTextSize(2);
-    char dayLabel[32];
-    snprintf(dayLabel, sizeof(dayLabel), "%s %d/%d", dayNames[dow], dayMonth, dayDay);
-    M5.Display.drawString(dayLabel, 10, y + 5);
-    
-    // Show events for this day - arranged horizontally with wrapping
-    int eventX = 200;  // Start events after the date
-    int eventY = y + 10;
-    int lineHeight = 30;
-    setCalendarFont();
-    M5.Display.setTextSize(1);
-    
-    for (int i = 0; i < g_eventCount; i++) {
-      // Use recurrence-aware date matching
-      if (eventOccursOnDate(g_events[i], dayYear, dayMonth, dayDay)) {
-        
-        // Check if we need to wrap to next line
-        if (eventX > w - 300 && eventY < y + cellH - lineHeight - 5) {
-          eventX = 200;
-          eventY += lineHeight;
-        }
-        
-        // Stop if we run out of vertical space
-        if (eventY > y + cellH - lineHeight - 5) {
-          break;
-        }
-        
-        // Show time if available
-        if (g_events[i].time.length() > 0) {
-          M5.Display.setTextColor(TFT_CYAN);
-          M5.Display.drawString(g_events[i].time, eventX, eventY);
-          eventX += 80;
-        }
-        
-        // Show event name
-        M5.Display.setTextColor(TFT_YELLOW);
-        String eventText = g_events[i].summary;
-        // Limit event text width
-        if (eventText.length() > 20) {
-          eventText = eventText.substring(0, 20) + "...";
-        }
-        M5.Display.drawString(eventText, eventX, eventY);
-        M5.Display.setTextColor(TFT_WHITE);
-        
-        // Move to next event position
-        eventX += 250;
-      }
-    }
-    unloadCustomFont();
-    
-    // Cell border
-    M5.Display.drawRect(0, y, w, cellH, TFT_DARKGREY);
-  }
-  
-  // Navigation hint
-  M5.Display.setTextDatum(BC_DATUM);
-  M5.Display.setTextSize(1);
-  M5.Display.drawString("< Prev Week | Next Week > | Tap top-left to exit", 
-                        M5.Display.width() / 2, M5.Display.height() - 5);
-  M5.Display.setTextDatum(TL_DATUM);
-}
+  int h = M5.Display.height();
+  int margin = 20;
+  int gap = 12;
+  int rows = 2;
+  int cols = 4;
 
-void drawTodoList() {
-  M5.Display.clear(TFT_BLACK);
-  M5.Display.setTextColor(TFT_WHITE);
-  
-  // Header
-  M5.Display.setTextSize(2);
-  M5.Display.setTextDatum(TC_DATUM);
-  M5.Display.drawString("To-Do List", M5.Display.width() / 2, 10);
-  
-  // Task list
-  M5.Display.setTextSize(1);
-  M5.Display.setTextDatum(TL_DATUM);
-  int y = 50;
-  int taskHeight = 80;
-  int visibleTasks = (M5.Display.height() - 80) / taskHeight;
-  
-  if (g_taskCount == 0) {
-    M5.Display.setTextDatum(MC_DATUM);
-    M5.Display.drawString("No tasks found", M5.Display.width() / 2, M5.Display.height() / 2);
-    M5.Display.setTextDatum(TL_DATUM);
-  } else {
-    setTodoFont();
-    for (int i = g_taskScrollOffset; i < g_taskCount && i < g_taskScrollOffset + visibleTasks; i++) {
-      int taskY = y + (i - g_taskScrollOffset) * taskHeight;
-      
-      // Checkbox
-      int cbSize = 40;
-      int cbX = 20;
-      int cbY = taskY + 10;
-      unloadCustomFont();
-      M5.Display.drawRect(cbX, cbY, cbSize, cbSize, TFT_WHITE);
-      if (g_tasks[i].completed) {
-        M5.Display.fillRect(cbX + 3, cbY + 3, cbSize - 6, cbSize - 6, TFT_GREEN);
-      }
-      
-      // Task text
-      setTodoFont();
-      String title = g_tasks[i].title;
-      if (title.length() > 28) {
-        title = title.substring(0, 28) + "...";
-      }
-      uint32_t textColor = g_tasks[i].completed ? TFT_DARKGREY : TFT_WHITE;
-      M5.Display.setTextColor(textColor);
-      M5.Display.drawString(title, cbX + cbSize + 10, taskY + 15);
-      M5.Display.setTextColor(TFT_WHITE);
-      
-      // Separator line
-      unloadCustomFont();
-      M5.Display.drawLine(10, taskY + taskHeight - 2, M5.Display.width() - 10, 
-                         taskY + taskHeight - 2, TFT_DARKGREY);
-    }
-    unloadCustomFont();
+  int iconW = (w - margin * 2 - gap * (cols - 1)) / cols;
+  int iconH = (h - margin * 2 - gap * (rows - 1)) / rows;
+
+  for (int i = 0; i < kIconCount; ++i) {
+    int row = i / cols;
+    int col = i % cols;
+    int x = margin + col * (iconW + gap);
+    int y = margin + row * (iconH + gap);
+    g_icons[i] = {kIconLabels[i], x, y, iconW, iconH};
   }
-  
-  // Scroll indicator and navigation hint
-  M5.Display.setTextDatum(BC_DATUM);
-  if (g_taskCount > visibleTasks) {
-    char scrollInfo[32];
-    snprintf(scrollInfo, sizeof(scrollInfo), "Task %d-%d of %d", 
-             g_taskScrollOffset + 1, 
-             min(g_taskScrollOffset + visibleTasks, g_taskCount),
-             g_taskCount);
-    M5.Display.drawString(scrollInfo, M5.Display.width() / 2, M5.Display.height() - 20);
-  }
-  M5.Display.drawString("Left: Scroll Up | Right: Scroll Down | Top-left: Exit",
-                        M5.Display.width() / 2, M5.Display.height() - 5);
-  M5.Display.setTextDatum(TL_DATUM);
 }
 
 void drawQRCode(const char* text, int x, int y, int size) {
@@ -574,71 +370,47 @@ void drawQRCode(const char* text, int x, int y, int size) {
   M5.Display.drawRect(x, y, drawSize, drawSize, TFT_BLACK);
 }
 
-void layoutIcons() {
-  int w = M5.Display.width();
-  int h = M5.Display.height();
-  int margin = 20;
-  int gap = 12;
-  int rows = 2;
-  int cols = 4;
-
-  int iconW = (w - margin * 2 - gap * (cols - 1)) / cols;
-  int iconH = (h - margin * 2 - gap * (rows - 1)) / rows;
-
-  for (int i = 0; i < kIconCount; ++i) {
-    int row = i / cols;
-    int col = i % cols;
-    int x = margin + col * (iconW + gap);
-    int y = margin + row * (iconH + gap);
-    g_icons[i] = {kIconLabels[i], x, y, iconW, iconH};
-  }
+bool hitTest(const Icon& icon, int x, int y) {
+  return x >= icon.x && x <= (icon.x + icon.w) && y >= icon.y && y <= (icon.y + icon.h);
 }
+
+// ========================
+// Screen drawing functions
+// ========================
 
 void drawWelcome() {
   M5.Display.clear(TFT_BLACK);
-  M5.Display.setTextColor(TFT_WHITE);
 
   int w = M5.Display.width();
   int h = M5.Display.height();
 
-  // Large centered app name - use smooth FreeSans font
-  M5.Display.setFont(&fonts::FreeSans24pt7b);
-  M5.Display.setTextSize(1);  // No scaling for smooth font
-  M5.Display.setTextDatum(MC_DATUM);
-  M5.Display.drawString(kAppName, w / 2, h / 2 - 50);
-  
-  // Chinese subtitle centered
-  M5.Display.setFont(&fonts::efontTW_24);
-  M5.Display.setTextSize(1.5);  // Slightly larger than normal
-  M5.Display.drawString("有趣的ESP32之旅", w / 2, h / 2 + 10);
-  M5.Display.setFont(&fonts::Font0);
+  // Large centered app name
+  drawText(kAppName, w / 2, h / 2 - 50, TFT_WHITE, 42, Align::MiddleCenter, TFT_BLACK);
 
-  // Left-aligned version info - larger text
-  M5.Display.setTextDatum(TL_DATUM);
-  M5.Display.setTextSize(2);
-  M5.Display.setCursor(20, h / 2 + 50);
-  M5.Display.print("Version: ");
-  M5.Display.println(kAppVersion);
-  M5.Display.setCursor(20, h / 2 + 75);
-  M5.Display.print("Author: ");
-  M5.Display.println(kAuthor);
-  M5.Display.setCursor(20, h / 2 + 100);
-  M5.Display.print("Build: ");
-  M5.Display.print(__DATE__);
-  M5.Display.print(" ");
-  M5.Display.println(__TIME__);
-  
+  // Chinese subtitle centered
+  drawText("有趣的ESP32之旅", w / 2, h / 2 + 10, TFT_WHITE, 36, Align::MiddleCenter, TFT_BLACK);
+
+  // Left-aligned version info
+  char infoBuf[128];
+  snprintf(infoBuf, sizeof(infoBuf), "Version: %s", kAppVersion);
+  drawText(infoBuf, 20, h / 2 + 50, TFT_WHITE, 20, Align::TopLeft, TFT_BLACK);
+  snprintf(infoBuf, sizeof(infoBuf), "Author: %s", kAuthor);
+  drawText(infoBuf, 20, h / 2 + 75, TFT_WHITE, 20, Align::TopLeft, TFT_BLACK);
+  snprintf(infoBuf, sizeof(infoBuf), "Build: %s %s", __DATE__, __TIME__);
+  drawText(infoBuf, 20, h / 2 + 100, TFT_WHITE, 20, Align::TopLeft, TFT_BLACK);
+
   // Show SD card status
-  M5.Display.setCursor(20, h / 2 + 125);
-  M5.Display.print("SD Card: ");
-  if (g_sdMounted) {
-    M5.Display.setTextColor(TFT_GREEN);
-    M5.Display.println("OK");
-    M5.Display.setTextColor(TFT_WHITE);
+  snprintf(infoBuf, sizeof(infoBuf), "SD Card: %s", g_sdMounted ? "OK" : "Not Found");
+  drawText(infoBuf, 20, h / 2 + 125, g_sdMounted ? TFT_GREEN : TFT_RED, 20, Align::TopLeft, TFT_BLACK);
+
+  // Show WiFi / web server status
+  if (g_wifiConnected) {
+    snprintf(infoBuf, sizeof(infoBuf), "WiFi: %s", WiFi.localIP().toString().c_str());
+    drawText(infoBuf, 20, h / 2 + 150, TFT_GREEN, 20, Align::TopLeft, TFT_BLACK);
+    snprintf(infoBuf, sizeof(infoBuf), "Screenshot: http://%s/screenshot", WiFi.localIP().toString().c_str());
+    drawText(infoBuf, 20, h / 2 + 175, TFT_WHITE, 20, Align::TopLeft, TFT_BLACK);
   } else {
-    M5.Display.setTextColor(TFT_RED);
-    M5.Display.println("Not Found");
-    M5.Display.setTextColor(TFT_WHITE);
+    drawText("WiFi: Not Connected", 20, h / 2 + 150, TFT_RED, 20, Align::TopLeft, TFT_BLACK);
   }
 
   int qrSize = 140;
@@ -654,230 +426,139 @@ void drawWelcome() {
 
   // Draw QR code
   drawQRCode(kGithubUrl, qrX, qrY, qrSize);
-  M5.Display.setCursor(qrX, qrY - 14);
-  M5.Display.print("GitHub");
+  drawText("GitHub", qrX, qrY - 14, TFT_WHITE, 16, Align::TopLeft, TFT_BLACK);
+
+  drawStatusBar(TFT_BLACK);
 }
 
 void drawDashboard() {
   M5.Display.clear(TFT_BLACK);
   M5.Display.setTextColor(TFT_WHITE);
   layoutIcons();
-  
+
   for (int i = 0; i < kIconCount; ++i) {
     const auto& icon = g_icons[i];
-    
     bool iconDrawn = false;
-    
-    // Try to load icon from SD card if available
-    if (g_sdMounted) {
-      const char* path = getIconPath(i);
-      if (SD_MMC.exists(path)) {
-        // Read PNG file into memory buffer and draw scaled
-        auto file = SD_MMC.open(path);
-        if (file) {
-          size_t fileSize = file.size();
-          uint8_t* buffer = (uint8_t*)malloc(fileSize);
-          if (buffer) {
-            size_t bytesRead = file.read(buffer, fileSize);
-            if (bytesRead == fileSize) {
-              // Draw PNG directly to display, then get dimensions
-              // First, determine PNG dimensions by decoding header
-              M5Canvas canvas(&M5.Display);
-              canvas.createSprite(512, 512); // Max expected size
-              
-              if (canvas.drawPng(buffer, fileSize, 0, 0)) {
-                int srcWidth = canvas.width();
-                int srcHeight = canvas.height();
-                
-                // Center the scaled icon in the grid cell
-                int imgX = icon.x + (icon.w - kIconDisplaySize) / 2;
-                int imgY = icon.y + (icon.h - kIconDisplaySize) / 2;
-                
-                // Calculate scale to fit within 200x200
-                float scaleX = (float)kIconDisplaySize / srcWidth;
-                float scaleY = (float)kIconDisplaySize / srcHeight;
-                float scale = min(scaleX, scaleY);
-                
-                // Calculate actual display size maintaining aspect ratio
-                int displayW = srcWidth * scale;
-                int displayH = srcHeight * scale;
-                
-                // Center in the 200x200 area
-                int finalX = imgX + (kIconDisplaySize - displayW) / 2;
-                int finalY = imgY + (kIconDisplaySize - displayH) / 2;
-                
-                // Push sprite scaled
-                canvas.pushRotateZoom(finalX + displayW / 2, finalY + displayH / 2,
-                                     0, scale, scale);
-                iconDrawn = true;
-              }
-              canvas.deleteSprite();
-            }
-            free(buffer);
-          }
-          file.close();
-        }
-      }
+
+    // Use PSRAM-cached icon sprite (no SD access at runtime)
+    if (s_iconSprites[i]) {
+      int srcWidth = s_iconSprites[i]->width();
+      int srcHeight = s_iconSprites[i]->height();
+      int imgX = icon.x + (icon.w - kIconDisplaySize) / 2;
+      int imgY = icon.y + (icon.h - kIconDisplaySize) / 2;
+      float scaleX = (float)kIconDisplaySize / srcWidth;
+      float scaleY = (float)kIconDisplaySize / srcHeight;
+      float scale = min(scaleX, scaleY);
+      int displayW = srcWidth * scale;
+      int displayH = srcHeight * scale;
+      int finalX = imgX + (kIconDisplaySize - displayW) / 2;
+      int finalY = imgY + (kIconDisplaySize - displayH) / 2;
+      s_iconSprites[i]->pushRotateZoom(finalX + displayW / 2, finalY + displayH / 2,
+                                       0, scale, scale);
+      iconDrawn = true;
     }
-    
-    // Always draw label below the icon - use smooth Chinese font
-    M5.Display.setTextColor(TFT_WHITE);
-    M5.Display.setFont(&fonts::efontTW_24);  // Smooth anti-aliased font
-    M5.Display.setTextSize(1);  // Keep font smooth without scaling
-    M5.Display.setTextDatum(TC_DATUM); // Top center
-    int labelY = icon.y + icon.h - 35; // Position label near bottom of cell
-    M5.Display.drawString(icon.label, icon.x + icon.w / 2, labelY);
-    M5.Display.setTextDatum(TL_DATUM);
-    M5.Display.setFont(&fonts::Font0);
-    
+
+    // Always draw label below the icon
+    int labelY = icon.y + icon.h - 35;
+    drawText(icon.label, icon.x + icon.w / 2, labelY, TFT_WHITE, 24, Align::TopCenter);
+
     // Draw border if icon not loaded
     if (!iconDrawn) {
       M5.Display.drawRect(icon.x, icon.y, icon.w, icon.h, TFT_WHITE);
     }
   }
-}
 
-void loadPhotoList() {
-  g_photoCount = 0;
-  if (!g_sdMounted) return;
-  
-  File dir = SD_MMC.open("/M5Stack-Tab-5-Adventure/photo-frame");
-  if (!dir || !dir.isDirectory()) return;
-  
-  File file = dir.openNextFile();
-  while (file && g_photoCount < 100) {
-    String name = file.name();
-    name.toLowerCase();
-    if (!file.isDirectory() && (name.endsWith(".jpg") || name.endsWith(".png") || name.endsWith(".jpeg"))) {
-      g_photoFiles[g_photoCount++] = String(file.path());
-    }
-    file.close();
-    file = dir.openNextFile();
-  }
-  dir.close();
-}
-
-void drawPhotoFrame() {
-  if (g_photoCount == 0) {
-    M5.Display.clear(TFT_BLACK);
-    M5.Display.setTextColor(TFT_WHITE);
-    M5.Display.setFont(&fonts::efontTW_16);
-    M5.Display.setTextDatum(MC_DATUM);
-    M5.Display.drawString("No photos found in", M5.Display.width() / 2, M5.Display.height() / 2 - 20);
-    M5.Display.drawString("/M5Stack-Tab-5-Adventure/photo-frame", M5.Display.width() / 2, M5.Display.height() / 2 + 20);
-    M5.Display.setTextDatum(TL_DATUM);
-    return;
-  }
-  
-  // Draw new photo if first time, timer elapsed, or manual navigation
-  unsigned long now = millis();
-  bool shouldChange = (g_currentPhotoIndex < 0) || 
-                      (now - g_lastPhotoChange >= kPhotoInterval) ||
-                      g_forcePhotoRedraw;
-  
-  if (shouldChange) {
-    g_forcePhotoRedraw = false;
-    
-    // Random photo only for auto-advance
-    if (g_currentPhotoIndex < 0 || (now - g_lastPhotoChange >= kPhotoInterval)) {
-      g_currentPhotoIndex = random(g_photoCount);
-    }
-    g_lastPhotoChange = now;
-    
-    // Clear screen
-    M5.Display.clear(TFT_BLACK);
-    
-    // Load and display the pre-sized image (1200 width)
-    const char* photoPath = g_photoFiles[g_currentPhotoIndex].c_str();
-    File file = SD_MMC.open(photoPath);
-    if (file) {
-      size_t fileSize = file.size();
-      uint8_t* buffer = (uint8_t*)malloc(fileSize);
-      if (buffer) {
-        size_t bytesRead = file.read(buffer, fileSize);
-        if (bytesRead == fileSize) {
-          bool isPng = String(photoPath).endsWith(".png");
-          
-          // Use canvas for instant display without top-to-bottom effect
-          M5Canvas canvas(&M5.Display);
-          canvas.createSprite(1200, 675); // Full image size
-          
-          // Draw to canvas first
-          if (isPng) {
-            canvas.drawPng(buffer, fileSize, 0, 0);
-          } else {
-            canvas.drawJpg(buffer, fileSize, 0, 0);
-          }
-          
-          // Push canvas to display all at once (centered)
-          int x = (M5.Display.width() - 1200) / 2;
-          canvas.pushSprite(x, 0);
-          canvas.deleteSprite();
-        }
-        free(buffer);
-      }
-      file.close();
-    }
-  }
+  // Status bar overlay (on dashboard, just time + battery, no back button)
+  drawStatusBar(TFT_BLACK);
 }
 
 void drawAppScreen(int index) {
   M5.Display.clear(TFT_BLACK);
-  M5.Display.setTextColor(TFT_WHITE);
-  M5.Display.setTextSize(2);
-  M5.Display.setCursor(20, 20);
-  M5.Display.print("App ");
-  M5.Display.println(index + 1);
-
-  M5.Display.setTextSize(1);
-  M5.Display.setCursor(20, 60);
-  M5.Display.println("Tap anywhere to return");
-  M5.Display.drawRect(10, 10, 80, 30, TFT_WHITE);
-  M5.Display.setCursor(18, 18);
-  M5.Display.println("Back");
+  char appBuf[16];
+  snprintf(appBuf, sizeof(appBuf), "App %d", index + 1);
+  drawText(appBuf, 20, 40, TFT_WHITE, 36, Align::TopLeft, TFT_BLACK);
+  drawText("Tap anywhere to return", 20, 80, TFT_WHITE, 20, Align::TopLeft, TFT_BLACK);
+  drawStatusBar(TFT_BLACK);
+  drawBackButton(TFT_BLACK);
 }
 
-bool hitTest(const Icon& icon, int x, int y) {
-  return x >= icon.x && x <= (icon.x + icon.w) && y >= icon.y && y <= (icon.y + icon.h);
-}
-}
+// ========================
+// setup() and loop()
+// ========================
 
 void setup() {
-  // put your setup code here, to run once:
   auto cfg = M5.config();
   M5.begin(cfg);
   M5.Display.setRotation(kRotationLandscape);
   M5.Display.setBrightness(kBrightness);
-  
+
   // Initialize SD card with M5Stack Tab 5 pins (SD_MMC)
   SD_MMC.setPins(43, 44, 39, 40, 41, 42); // CLK, CMD, D0, D1, D2, D3
   g_sdMounted = SD_MMC.begin("/sdcard", true); // One bit mode
-  
-  // Load custom fonts from SD card
-  loadCustomFonts();
-  
+
+  // Delete macOS dot files from SD card
+  if (g_sdMounted) cleanMacDotFiles("/");
+
+  // Load TTF font from SD card
+  loadTTFFont();
+
+  // Load mahjong tile sprites from SD card PNGs into PSRAM
+  loadMjSprites();
+
+  // Load dashboard icon sprites from SD card PNGs into PSRAM
+  loadIconSprites();
+
+  // USB MSC is activated on-demand from the Setup screen.
+  // With USB_MODE=1, Serial uses USB-Serial-JTAG (always works for
+  // upload/debug). When user taps "Enable MSC", we swap the FSLS PHY
+  // and call USB.begin() to start TinyUSB with MSC on the USB-C port.
+
+  // Load persisted settings (timezone, etc.)
+  loadSavedSettings();
+
   // Initialize random seed
   randomSeed(esp_random());
-  
+
   g_screen = Screen::Welcome;
-  g_needsRedraw = true;
+  g_needsRedraw = false;
+
+  // Draw welcome screen immediately
+  drawWelcome();
+
+  startWebServer();
 }
 
 void loop() {
-  // put your main code here, to run repeatedly:
   M5.update();
+
+  tryConnectWiFi();
+  if (g_wifiConnected) g_webServer.handleClient();
+
+  // Poll Mac Stats server
+  if (g_screen == Screen::App6) pollMacStats();
 
   if (g_needsRedraw) {
     g_needsRedraw = false;
     switch (g_screen) {
-      case Screen::Welcome:
-        drawWelcome();
-        break;
       case Screen::Dashboard:
         drawDashboard();
         break;
       case Screen::App1:
-        drawCalendar();
+        if (g_calNeedsLoad) {
+          // Show loading screen first
+          M5.Display.clear(TFT_BLACK);
+          drawText("Loading calendar...", M5.Display.width() / 2, M5.Display.height() / 2,
+                   TFT_WHITE, 32, Align::TopCenter);
+          drawStatusBar(TFT_BLACK);
+          drawBackButton(TFT_BLACK);
+          // Fetch will happen on next loop iteration
+          break;
+        }
+        if (g_calDetailDay >= 0) {
+          drawCalendarDetail();
+        } else {
+          drawCalendar();
+        }
         break;
       case Screen::App2:
         drawTodoList();
@@ -886,25 +567,49 @@ void loop() {
         drawPhotoFrame();
         break;
       case Screen::App4:
-        drawAppScreen(3);
+        drawMahjongCalculator();
         break;
       case Screen::App5:
-        drawAppScreen(4);
+        drawToys();
         break;
       case Screen::App6:
-        drawAppScreen(5);
+        drawMacStats();
         break;
       case Screen::App7:
-        drawAppScreen(6);
+        drawSetup();
+        if (g_tzPopupActive) drawTimezonePopup();
+        if (g_photoFolderPopupActive) drawPhotoFolderPopup();
+        if (g_statsIpPopupActive) drawStatsIpPopup();
         break;
       case Screen::App8:
-        drawAppScreen(7);
+        drawWelcome();
+        break;
+      case Screen::Welcome:
+        drawWelcome();
         break;
     }
   }
-  
-  // Keep updating photo frame for slideshow
-  if (g_screen == Screen::App3) {
+
+  // Deferred calendar fetch — runs after "Loading..." screen was drawn
+  if (g_calNeedsLoad && g_screen == Screen::App1) {
+    g_calNeedsLoad = false;
+    loadCalendarEvents();
+    g_needsRedraw = true;
+    return;  // redraw calendar on next loop
+  }
+
+  // Toys sub-apps: continuous animation redraw
+  if (g_screen == Screen::App5) {
+    ToySubApp sub = getToySubApp();
+    if (sub == ToySubApp::Clock || sub == ToySubApp::Sky || sub == ToySubApp::Terminal || sub == ToySubApp::PwCrack) {
+      drawToys();
+    }
+  }
+
+  // Keep updating photo frame for slideshow (only when timer expires or forced)
+  if (g_screen == Screen::App3 &&
+      (g_forcePhotoRedraw || g_currentPhotoIndex < 0 ||
+       millis() - g_lastPhotoChange >= kPhotoInterval)) {
     drawPhotoFrame();
   }
 
@@ -913,35 +618,81 @@ void loop() {
     int tx = t.x;
     int ty = t.y;
 
+    // Debounce: skip touch events within 500ms of a screen transition
+    static unsigned long lastScreenChange = 0;
+    unsigned long now = millis();
+    if (now - lastScreenChange < 500) {
+      Serial.printf("Touch debounced at (%d,%d) dt=%lu\n", tx, ty, now - lastScreenChange);
+      return;
+    }
+
+    Serial.printf("Touch at (%d,%d) screen=%d\n", tx, ty, (int)g_screen);
+
+    // Welcome screen: tap anywhere to enter dashboard
     if (g_screen == Screen::Welcome) {
       g_screen = Screen::Dashboard;
       g_needsRedraw = true;
+      lastScreenChange = millis();
       return;
+    }
+
+    // Universal back button (lower-right corner) — any non-dashboard screen returns to dashboard
+    if (g_screen != Screen::Dashboard && g_screen != Screen::Welcome && hitBackButton(tx, ty)) {
+      if (g_screen == Screen::App4) g_mjFirstDraw = true; // mahjong: force full clear on re-entry
+      // Toys sub-apps: back goes to Toys menu first
+      if (g_screen == Screen::App5 && handleToyBackButton()) {
+        lastScreenChange = millis();
+        return;
+      }
+      g_screen = Screen::Dashboard;
+      g_needsRedraw = true;
+      lastScreenChange = millis();
+      return;
+    }
+
+    // Toys menu touch handling
+    if (g_screen == Screen::App5) {
+      if (handleToysTouch(tx, ty)) {
+        lastScreenChange = millis();
+        return;
+      }
     }
 
     if (g_screen == Screen::Dashboard) {
       for (int i = 0; i < 8; ++i) {
         if (hitTest(g_icons[i], tx, ty)) {
-          if (i == 7) {
-            g_screen = Screen::Welcome;
-          } else {
-            g_screen = static_cast<Screen>(static_cast<int>(Screen::App1) + i);
-            // Load calendar events when entering calendar
-            if (i == 0) {
-              loadCalendarEvents();
-            }
-            // Load tasks when entering todo
-            if (i == 1) {
-              loadTodoTasks();
-              g_taskScrollOffset = 0;
-            }
-            // Load photo list when entering photo frame
-            if (i == 2) {
-              loadPhotoList();
-              g_currentPhotoIndex = -1;
-            }
+          g_screen = static_cast<Screen>(static_cast<int>(Screen::App1) + i);
+          Serial.printf("Icon %d hit -> screen %d\n", i, (int)g_screen);
+          // Load calendar events when entering calendar
+          if (i == 0) {
+            g_calDetailDay = -1;
+            g_calDetailScroll = 0;
+            g_calNeedsLoad = true;  // defer fetch to next loop so Loading screen shows first
+          }
+          // Load tasks when entering todo
+          if (i == 1) {
+            loadTodoTasks();
+            g_taskScrollOffset = 0;
+          }
+          // Load photo list when entering photo frame
+          if (i == 2) {
+            loadPhotoList();
+            g_currentPhotoIndex = -1;
+          }
+          // Set first-draw flag when entering mahjong
+          if (i == 3) {
+            g_mjFirstDraw = true;
+          }
+          // Init Toys menu when entering App5
+          if (i == 4) {
+            initToys();
+          }
+          // Init Mac Stats when entering App6
+          if (i == 5) {
+            initMacStats();
           }
           g_needsRedraw = true;
+          lastScreenChange = millis();
           return;
         }
       }
@@ -950,26 +701,55 @@ void loop() {
 
     // Calendar navigation
     if (g_screen == Screen::App1) {
-      // Top-left corner (100x100 area) = back to dashboard
+      // Top-left corner (100x100 area) = back (detail->week or week->dashboard)
       if (tx < 100 && ty < 100) {
-        g_screen = Screen::Dashboard;
+        if (g_calDetailDay >= 0) {
+          g_calDetailDay = -1;
+          g_calDetailScroll = 0;
+        } else {
+          g_screen = Screen::Dashboard;
+          lastScreenChange = millis();
+        }
         g_needsRedraw = true;
         return;
       }
-      
-      // Left half = previous week
+
+      if (g_calDetailDay >= 0) {
+        // Detail view: tap back button area or top half = scroll up, bottom half = scroll down
+        if (ty < M5.Display.height() / 2) {
+          g_calDetailScroll -= 3;
+          if (g_calDetailScroll < 0) g_calDetailScroll = 0;
+        } else {
+          g_calDetailScroll += 3;
+        }
+        g_needsRedraw = true;
+        return;
+      }
+
+      // Week view
+      int headerHeight = 50;
+      int footerHeight = 25;
+      int availableHeight = M5.Display.height() - headerHeight - footerHeight;
+      int cellH = availableHeight / 7;
+
+      // Tap on day row (right side, x >= 180 = event area) -> enter detail view
+      if (tx >= 180 && ty >= headerHeight && ty < headerHeight + 7 * cellH) {
+        int tappedDow = (ty - headerHeight) / cellH;
+        if (tappedDow >= 0 && tappedDow < 7) {
+          g_calDetailDay = tappedDow;
+          g_calDetailScroll = 0;
+          g_needsRedraw = true;
+          return;
+        }
+      }
+
+      // Left side or footer = week navigation
       if (tx < M5.Display.width() / 2) {
         g_weekOffset--;
-        g_needsRedraw = true;
-        return;
-      }
-      
-      // Right half = next week
-      if (tx >= M5.Display.width() / 2) {
+      } else {
         g_weekOffset++;
-        g_needsRedraw = true;
-        return;
       }
+      g_needsRedraw = true;
       return;
     }
 
@@ -979,11 +759,12 @@ void loop() {
       if (tx < 100 && ty < 100) {
         g_screen = Screen::Dashboard;
         g_needsRedraw = true;
+        lastScreenChange = millis();
         return;
       }
-      
-      int visibleTasks = (M5.Display.height() - 80) / 40;
-      
+
+      int visibleTasks = (M5.Display.height() - 80) / 80;
+
       // Left half = scroll up
       if (tx < M5.Display.width() / 2) {
         if (g_taskScrollOffset > 0) {
@@ -992,7 +773,7 @@ void loop() {
         }
         return;
       }
-      
+
       // Right half = scroll down
       if (tx >= M5.Display.width() / 2) {
         if (g_taskScrollOffset + visibleTasks < g_taskCount) {
@@ -1004,15 +785,277 @@ void loop() {
       return;
     }
 
-    // Photo frame navigation
-    if (g_screen == Screen::App3) {
-      // Top-left corner (100x100 area) = back to dashboard
-      if (tx < 100 && ty < 100) {
-        g_screen = Screen::Dashboard;
+    // Mahjong calculator navigation
+    if (g_screen == Screen::App4) {
+      // Language switch button (before battery area)
+      {
+        int hitX = M5.Display.width() - 210, hitY = 0;
+        int hitW = 100, hitH = 48;
+        if (tx >= hitX && tx <= hitX + hitW && ty <= hitH) {
+          g_mjLang = (MjLang)(((int)g_mjLang + 1) % 3);
+          // Immediate visual feedback: redraw just the button
+          {
+            const char* langNames[] = {"\xe4\xb8\xad", "\xe6\x97\xa5", "EN"};
+            int lbW = 52, lbH = 32;
+            int lbX = M5.Display.width() - 170, lbY = 8;
+            M5.Display.fillRoundRect(lbX, lbY, lbW, lbH, 6, 0x4E8A);
+            drawText(langNames[(int)g_mjLang], lbX + lbW / 2, lbY + lbH / 2, TFT_WHITE, 20, Align::MiddleCenter, 0x4E8A);
+          }
+          // Re-calculate on result page so yaku/limit names update to new language
+          if (g_mjPage == 1) {
+            mjTryCalculate();
+            g_mjPage = 1; // ensure we stay on result page
+          }
+          g_mjFirstDraw = true;
+          g_needsRedraw = true;
+          return;
+        }
+      }
+
+      // Results page: tap anywhere to go back to picker
+      if (g_mjPage == 1) {
+        g_mjPage = 0;
+        g_mjFirstDraw = true; // force full screen clear when returning to picker
         g_needsRedraw = true;
         return;
       }
-      
+
+      // Condition buttons (y = kMjCondY to kMjCondY + kMjCondH)
+      if (ty >= kMjCondY && ty <= kMjCondY + kMjCondH) {
+        int cx = 65;
+        for (int ci = 0; ci < 6; ci++) {
+          if (tx >= cx && tx <= cx + kMjCondW) {
+            switch (ci) {
+              case 0: // Round wind: toggle East/South
+                g_mjRoundWind = (g_mjRoundWind == 27) ? 28 : 27;
+                break;
+              case 1: // Seat wind: cycle E->S->W->N
+                g_mjSeatWind++;
+                if (g_mjSeatWind > 30) g_mjSeatWind = 27;
+                break;
+              case 2: // Riichi: cycle 無->立直->立直一發->雙立直->雙立直一發
+                g_mjRiichi = (g_mjRiichi + 1) % kMjRiichiModeCount;
+                break;
+              case 3: // Win method: cycle through 9 methods
+                g_mjWinMethod = (g_mjWinMethod + 1) % kMjWinMethodCount;
+                break;
+              case 4: // Honba: left half -, right half +
+                if (tx < cx + kMjCondW / 2) {
+                  if (g_mjHonba > 0) g_mjHonba--;
+                } else {
+                  if (g_mjHonba < 20) g_mjHonba++;
+                }
+                break;
+              case 5: // Dora: left half -, right half +
+                if (tx < cx + kMjCondW / 2) {
+                  if (g_mjDora > 0) g_mjDora--;
+                } else {
+                  if (g_mjDora < 13) g_mjDora++;
+                }
+                break;
+            }
+            g_mjCondRedraw = true;
+            g_needsRedraw = true;
+            return;
+          }
+          cx += kMjCondW + kMjCondGap;
+        }
+      }
+
+      // Clear/Calculate button hit test (must be before tile grid since it overlaps row 4)
+      int btnX = kMjGridX + 7 * (kMjTileW + kMjGapX) + 10;
+      int btnY2 = kMjGridY + 3 * (kMjTileH + kMjGapY);
+      int btnW = (M5.Display.width() - btnX - 10) / 2 - 5;
+      if (ty >= btnY2 && ty <= btnY2 + kMjTileH) {
+        if (tx >= btnX && tx <= btnX + btnW) {
+          // Clear button - reset everything
+          memset(g_mjHand, 0, sizeof(g_mjHand));
+          g_mjWinTile = -1;
+          g_mjMeldCount = 0;
+          g_mjErrMsg[0] = '\0';
+          g_mjSelMode = 0;       // reset mode to 手牌
+          g_mjWinMethod = 0;     // reset 和牌 to 榮和
+          g_mjRoundWind = 27;    // reset 場風 to 東場
+          g_mjSeatWind = 27;     // reset 自風 to 東家
+          g_mjRiichi = 0;
+          g_mjHonba = 0;
+          g_mjDora = 0;
+          g_mjFirstDraw = true;  // force full redraw
+          g_needsRedraw = true;
+          return;
+        }
+        int calcBtnX = btnX + btnW + 10;
+        if (tx >= calcBtnX && tx <= calcBtnX + btnW) {
+          // Calculate button
+          mjTryCalculate();
+          return;
+        }
+      }
+
+      // Tile picker grid hit test
+      if (ty >= kMjGridY && ty < kMjGridY + 4 * (kMjTileH + kMjGapY)) {
+        int row = (ty - kMjGridY) / (kMjTileH + kMjGapY);
+        int col = (tx - kMjGridX) / (kMjTileW + kMjGapX);
+        int maxCol = (row < 3) ? 9 : 7;
+        if (col >= 0 && col < maxCol && row >= 0 && row < 4) {
+          int tileX = kMjGridX + col * (kMjTileW + kMjGapX);
+          int tileY = kMjGridY + row * (kMjTileH + kMjGapY);
+          if (tx >= tileX && tx < tileX + kMjTileW &&
+              ty >= tileY && ty < tileY + kMjTileH) {
+            int tile = (row < 3) ? row * 9 + col : 27 + col;
+            g_mjErrMsg[0] = '\0';
+            int prevMode = g_mjSelMode;
+            switch (g_mjSelMode) {
+              case 0: // 手牌 - add to hand
+                if (mjTotalUsed(tile) < 4 && mjHandCount() < mjMaxHandTiles())
+                  g_mjHand[tile]++;
+                break;
+              case 1: { // 吃 - add chi meld (3 consecutive)
+                if (tile >= 27 || tile % 9 > 6) break; // invalid
+                bool canChi = true;
+                for (int k = 0; k < 3; k++)
+                  if (mjTotalUsed(tile + k) >= 4) { canChi = false; break; }
+                if (canChi && g_mjMeldCount < kMjMaxMelds) {
+                  g_mjMelds[g_mjMeldCount] = {1, tile};
+                  g_mjMeldCount++;
+                }
+                break;
+              }
+              case 2: // 碰 - add pon meld (3 same)
+                if ((4 - mjTotalUsed(tile)) >= 3 && g_mjMeldCount < kMjMaxMelds) {
+                  g_mjMelds[g_mjMeldCount] = {2, tile};
+                  g_mjMeldCount++;
+                }
+                break;
+              case 3: // 明槓 - add minkan meld (4 same)
+                if ((4 - mjTotalUsed(tile)) >= 4 && g_mjMeldCount < kMjMaxMelds) {
+                  g_mjMelds[g_mjMeldCount] = {3, tile};
+                  g_mjMeldCount++;
+                }
+                break;
+              case 4: // 暗槓 - add ankan meld (4 same)
+                if ((4 - mjTotalUsed(tile)) >= 4 && g_mjMeldCount < kMjMaxMelds) {
+                  g_mjMelds[g_mjMeldCount] = {4, tile};
+                  g_mjMeldCount++;
+                }
+                break;
+              case 5: // 和了牌
+                g_mjWinTile = tile;
+                g_mjSelMode = 0; // switch back to 手牌
+                break;
+            }
+            if (g_mjSelMode != prevMode)
+              g_mjPartialRedraw = false; // mode changed – full redraw for tab highlight
+            else
+              g_mjPartialRedraw = true;
+            g_needsRedraw = true;
+          }
+        }
+        return;
+      }
+
+      // Mode tabs hit test (7 tabs at bottom)
+      {
+        int tabH = 42, tabGap = 6;
+        int tabY = M5.Display.height() - tabH - 8;
+        const int tabWidths[] = {120, 80, 80, 110, 110, 130};
+        if (ty >= tabY && ty <= tabY + tabH) {
+          int tabX = 5;
+          for (int i = 0; i < 6; i++) {
+            int tw = tabWidths[i];
+            if (tx >= tabX && tx <= tabX + tw) {
+              g_mjSelMode = i;
+              g_needsRedraw = true;
+              return;
+            }
+            tabX += tw + tabGap;
+          }
+        }
+      }
+
+      // Hand display area: tap to remove tiles or melds
+      {
+        int handY = 120;
+        int miniW = 80, miniH = 95;
+        if (ty >= handY && ty <= handY + miniH) {
+          int hx = 5 + 40; // skip "手牌" label
+          int maxH = mjMaxHandTiles();
+          // Hand tiles
+          for (int t = 0; t < 34; t++) {
+            for (int c = 0; c < g_mjHand[t]; c++) {
+              if (tx >= hx && tx <= hx + miniW) {
+                g_mjHand[t]--;
+                g_mjPartialRedraw = true;
+                g_needsRedraw = true;
+                return;
+              }
+              hx += miniW;
+            }
+          }
+          // Meld groups: right-aligned (tap to remove entire meld)
+          int meldMiniW = 60;
+          if (g_mjMeldCount > 0) {
+            int totalMeldW = 0;
+            for (int mi = 0; mi < g_mjMeldCount; mi++) {
+              int meldSize = (g_mjMelds[mi].type >= 3) ? 4 : 3;
+              totalMeldW += meldSize * meldMiniW;
+              if (mi > 0) totalMeldW += 6;
+            }
+            int mx = M5.Display.width() - totalMeldW - 5;
+            for (int mi = 0; mi < g_mjMeldCount; mi++) {
+              if (mi > 0) mx += 6;
+              int meldSize = (g_mjMelds[mi].type >= 3) ? 4 : 3;
+              int meldTotalW = meldSize * meldMiniW;
+              if (tx >= mx && tx <= mx + meldTotalW) {
+                for (int j = mi; j < g_mjMeldCount - 1; j++)
+                  g_mjMelds[j] = g_mjMelds[j + 1];
+                g_mjMeldCount--;
+                g_mjPartialRedraw = true;
+                g_needsRedraw = true;
+                return;
+              }
+              mx += meldTotalW;
+            }
+          }
+          // Check if tapping on winning tile to clear it
+          if (g_mjWinTile >= 0) {
+            hx += 8 + 18; // gap + "和" label
+            if (tx >= hx && tx <= hx + miniW) {
+              g_mjWinTile = -1;
+              g_needsRedraw = true;
+              return;
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // Setup screen navigation
+    if (g_screen == Screen::App7) {
+      if (g_tzPopupActive) {
+        handleTimezonePopupTouch(tx, ty);
+      } else if (g_photoFolderPopupActive) {
+        handlePhotoFolderPopupTouch(tx, ty);
+      } else if (g_statsIpPopupActive) {
+        handleStatsIpPopupTouch(tx, ty);
+      } else {
+        handleSetupTouch(tx, ty);
+      }
+      lastScreenChange = millis();
+      return;
+    }
+
+    // Photo frame navigation
+    if (g_screen == Screen::App3) {
+      // Lower-right corner = back to dashboard (same area as back button)
+      if (hitBackButton(tx, ty)) {
+        g_screen = Screen::Dashboard;
+        g_needsRedraw = true;
+        lastScreenChange = millis();
+        return;
+      }
+
       // Left half = previous photo
       if (tx < M5.Display.width() / 2) {
         if (g_photoCount > 0) {
@@ -1025,7 +1068,7 @@ void loop() {
         }
         return;
       }
-      
+
       // Right half = next photo
       if (tx >= M5.Display.width() / 2) {
         if (g_photoCount > 0) {
@@ -1041,11 +1084,25 @@ void loop() {
       return;
     }
 
+    // Mac Stats: back button
+    if (g_screen == Screen::App6) {
+      if (hitBackButton(tx, ty)) {
+        stopMacStats();
+        g_screen = Screen::Dashboard;
+        g_needsRedraw = true;
+        lastScreenChange = millis();
+      }
+      return;
+    }
+
     // Other apps: tap anywhere to go back to dashboard
     if (g_screen != Screen::Welcome && g_screen != Screen::Dashboard) {
       g_screen = Screen::Dashboard;
       g_needsRedraw = true;
+      lastScreenChange = millis();
       return;
     }
   }
+
+  vTaskDelay(pdMS_TO_TICKS(10));  // yield CPU when idle
 }

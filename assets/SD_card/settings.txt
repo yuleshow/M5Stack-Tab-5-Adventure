@@ -1,0 +1,7 @@
+ssid=TeraTeams-2.4
+pass=Hello189
+tz=20
+gcal_url=https://calendar.google.com/calendar/ical/111536636613ed9c960abc398b54cdf9191b5596ca43270d233ce1b834ffe493%40group.calendar.google.com/public/basic.ics
+photo_transition=1
+photo_folders=*
+stats_url=http://192.168.1.123:5555/stats
